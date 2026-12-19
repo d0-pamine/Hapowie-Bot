@@ -53,7 +53,8 @@ def init_db():
                 accessories   TEXT    DEFAULT '',
                 equipped      TEXT    DEFAULT '',
                 gift_daily    REAL    DEFAULT 0,
-                gift_spent    INTEGER DEFAULT 0
+                gift_spent    INTEGER DEFAULT 0,
+                clan_id       TEXT
             )
         """)
         conn.execute("""
@@ -98,13 +99,39 @@ def init_db():
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS records (
-                record_type TEXT PRIMARY KEY,
-                user_id     INTEGER,
+                record_type TEXT NOT NULL,
+                user_id     INTEGER NOT NULL DEFAULT 0,
                 value       INTEGER,
                 username    TEXT,
-                timestamp   REAL
+                timestamp   REAL,
+                PRIMARY KEY (record_type, user_id)
             )
         """)
+        # Migrations for databases created by older versions.
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+        if "clan_id" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN clan_id TEXT")
+        record_pk = [
+            row["name"] for row in conn.execute("PRAGMA table_info(records)")
+            if row["pk"]
+        ]
+        if record_pk != ["record_type", "user_id"]:
+            conn.execute("""
+                CREATE TABLE records_new (
+                    record_type TEXT NOT NULL,
+                    user_id     INTEGER NOT NULL DEFAULT 0,
+                    value       INTEGER,
+                    username    TEXT,
+                    timestamp   REAL,
+                    PRIMARY KEY (record_type, user_id)
+                )
+            """)
+            conn.execute("""
+                INSERT OR REPLACE INTO records_new (record_type, user_id, value, username, timestamp)
+                SELECT record_type, COALESCE(user_id, 0), value, username, timestamp FROM records
+            """)
+            conn.execute("DROP TABLE records")
+            conn.execute("ALTER TABLE records_new RENAME TO records")
 
 
 def _now():
@@ -208,11 +235,11 @@ def is_banned(user_id):
 
 # ── Cooldown ─────────────────────────────────────────────────
 
-def remaining_cooldown(user_id):
+def remaining_cooldown(user_id, modifier=1.0):
     row = get_user(user_id)
     if not row:
         return 0.0
-    cd = get_cooldown_for_level(row["level"])
+    cd = get_cooldown_for_level(row["level"]) * modifier
     elapsed = _now() - row["last_hap"]
     return max(0.0, cd - elapsed)
 
@@ -444,9 +471,10 @@ def get_game(game_id):
 
 def record_gift(from_id, to_id, amount):
     with _connect() as conn:
+        # Latest gift per sender; composite PK is (record_type, user_id).
         conn.execute(
-            "INSERT INTO records (record_type, user_id, value, username, timestamp) VALUES ('gift',?, ?, ?, ?)",
-            (from_id, to_id, amount, _now()),
+            "INSERT OR REPLACE INTO records (record_type, user_id, value, username, timestamp) VALUES ('gift',?,?,?,?)",
+            (from_id, amount, str(to_id), _now()),
         )
 
 
@@ -495,7 +523,9 @@ def advance_quest(user_id):
 
 def get_all_records():
     with _connect() as conn:
-        return conn.execute("SELECT * FROM records WHERE record_type NOT LIKE 'quest_%'").fetchall()
+        return conn.execute(
+            "SELECT * FROM records WHERE record_type IN ('best_score','total_hops') ORDER BY value DESC"
+        ).fetchall()
 
 
 def get_record(record_type):
@@ -605,10 +635,10 @@ def create_clan(clan_id, name, leader_id):
                 "INSERT INTO clans (clan_id, name, leader_id, created_at) VALUES (?,?,?,?)",
                 (clan_id, name, leader_id, datetime.now().isoformat()),
             )
-            update_user(leader_id, clan_id=clan_id)
-            return True
         except sqlite3.IntegrityError:
             return False
+        conn.execute("UPDATE users SET clan_id=? WHERE user_id=?", (clan_id, leader_id))
+        return True
 
 
 def get_clan(clan_id):

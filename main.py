@@ -155,17 +155,32 @@ async def track_chat(update, ctx):
         _active_chats.add(update.effective_chat.id)
 
 
+_npc_task: asyncio.Task | None = None
+
+
+async def _post_init(app):
+    """Start background tasks on the application's own running event loop."""
+    global _npc_task
+    _npc_task = asyncio.create_task(npc_loop(app))
+
+
 # ── Main ──────────────────────────────────────────────────────
 
 def main():
     db.init_db()
     logger.info("Database initialized.")
-    app = ApplicationBuilder().token(BOT_TOKEN).job_queue(None).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .job_queue(None)
+        .post_init(_post_init)
+        .build()
+    )
 
     # Callback queries (inline buttons)
-    app.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(booster_|activate_|back_|refresh_|level_|bet_|pvp_|dice_|rps_|darts_|newgame_)"))
+    app.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(booster_|activate_|back_|refresh_|level_|pvp_|dice_|rps_|darts_|newgame_)"))
 
-    # PvP bet callback (separate pattern)
+    # PvP bet callback (separate pattern; must not overlap with callback_handler)
     app.add_handler(CallbackQueryHandler(handle_pvp_bet_callback, pattern=r"^bet_\d+$"))
 
     # Text messages
@@ -174,10 +189,6 @@ def main():
 
     # Track chats
     app.add_handler(MessageHandler(filters.ALL, track_chat), group=1)
-
-    # NPC loop
-    loop = asyncio.get_event_loop()
-    loop.create_task(npc_loop(app))
 
     logger.info("Hapoo bot is starting...")
     app.run_polling(drop_pending_updates=True)

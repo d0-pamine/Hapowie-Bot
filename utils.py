@@ -15,13 +15,26 @@ def random_emoji():
     return random.choice(FUN_EMOJIS)
 
 
+def _get_field(obj, key, default=None):
+    """Read a field from Telegram objects or DB rows/dicts."""
+    try:
+        keys = obj.keys()
+    except AttributeError:
+        return getattr(obj, key, default)
+    return obj[key] if key in keys else default
+
+
 def display_name(user):
+    first_name = _get_field(user, "first_name")
+    last_name = _get_field(user, "last_name")
+    username = _get_field(user, "username")
+    user_id = _get_field(user, "id") or _get_field(user, "user_id")
     parts = []
-    if user.first_name:
-        parts.append(user.first_name)
-    if user.last_name:
-        parts.append(user.last_name)
-    return " ".join(parts) if parts else user.username or str(user.id)
+    if first_name:
+        parts.append(first_name)
+    if last_name:
+        parts.append(last_name)
+    return " ".join(parts) if parts else username or str(user_id)
 
 
 def mention_name(user):

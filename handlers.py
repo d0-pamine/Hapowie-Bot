@@ -30,6 +30,7 @@ HOP_TEXT = "هاپ هاپ"
 
 # ── In-memory game state for PvP ─────────────────────────────
 _pvp_games = {}  # game_id -> {player1, player2, bet, game_type, status, p1_choice, p2_choice}
+GAME_NAMES = {"dice": "تاس", "rps": "سنگ-کاغذ-قیچی", "darts": "دارت"}
 
 
 # ── /start ────────────────────────────────────────────────────
@@ -74,13 +75,12 @@ async def handle_hop(update, ctx):
     active_booster_name, remaining = db.get_active_booster_remaining(user.id)
     cd_modifier = boost.get_cooldown_modifier(active_booster_name)
 
-    # Cooldown check
-    cooldown_left = db.remaining_cooldown(user.id)
+    # Cooldown check (active cooldown booster shortens the effective cooldown)
+    cooldown_left = db.remaining_cooldown(user.id, cd_modifier)
     if cooldown_left > 0:
-        adjusted_cd = cooldown_left * cd_modifier
         await msg.reply_text(
             f"⏳ وایس {display_name(user)} عزیز! "
-            f"هنوز *{format_cooldown(adjusted_cd)}* دیگه می‌تونی دوباره هاپ هاپ کنی! 🐶",
+            f"هنوز *{format_cooldown(cooldown_left)}* دیگه می‌تونی دوباره هاپ هاپ کنی! 🐶",
             parse_mode="Markdown",
         )
         return
@@ -153,7 +153,8 @@ async def handle_hop(update, ctx):
             )
 
     # Progress bar
-    level, hops_in, hops_needed, pct = db.get_hop_progress(user.id)
+    total_hops = db.get_user(user.id)["total_hops"]
+    level, hops_in, hops_needed, pct = db.get_hop_progress(total_hops)
     bar = db.make_progress_bar(pct)
     from config import LEVEL_NAMES
     lname, lemoji = LEVEL_NAMES.get(level, ("هاپو", "🐾"))
@@ -403,21 +404,15 @@ async def callback_handler(update, ctx):
         await handle_level_leaderboard_callback(query)
         return
 
-    # ── PvP Game Flow ──
-    if data.startswith("bet_"):
-        bet = int(data.split("_")[1])
-        # Store bet in pending state
-        if not hasattr(callback_handler, '_pending_pvp'):
-            callback_handler._pending_pvp = {}
-        callback_handler._pending_pvp[user.id] = {"bet": bet}
+    if data.startswith("newgame_"):
         await query.edit_message_text(
-            f"🎲 *مبلغ شرط: {format_points(bet)} ⭐*\n\n"
-            f"به پیام حریف ریپلای کن و بنویس:\n"
-            f"بازی تاس  /  بازی سنگ  /  بازی دارت",
+            "🔄 برای بازی جدید، روی پیام حریف ریپلای کن و دستور بازی رو بنویس:\n"
+            "بازی تاس  /  بازی سنگ  /  بازی دارت",
             parse_mode="Markdown",
         )
         return
 
+    # ── PvP Game Flow ──
     if data.startswith("pvp_accept_"):
         game_id = int(data.split("_")[2])
         if game_id not in _pvp_games:
@@ -430,10 +425,16 @@ async def callback_handler(update, ctx):
         if game["player2"] != user.id:
             await query.edit_message_text("❌ این دعوت مال تو نیست!")
             return
-        # Check balance
+        # Check balance of both players, then put both stakes into the pot.
         if db.get_points(user.id) < game["bet"]:
             await query.edit_message_text("❌ امتیاز کافی نداری!")
             return
+        if db.get_points(game["player1"]) < game["bet"]:
+            game["status"] = "rejected"
+            await query.edit_message_text("❌ موجودی امتیاز دعوت‌کننده کافی نیست!")
+            return
+        db.remove_points(game["player1"], game["bet"])
+        db.remove_points(game["player2"], game["bet"])
         game["status"] = "active"
         game["p1_choice"] = None
         game["p2_choice"] = None
@@ -449,21 +450,32 @@ async def callback_handler(update, ctx):
             kb = make_darts_keyboard(game_id)
         else:
             kb = None
-        await query.edit_message_text(
-            f"🎮 *بازی {game_type} شروع شد!*\n\n"
+        start_text = (
+            f"🎮 *بازی {GAME_NAMES.get(game_type, game_type)} شروع شد!*\n\n"
             f"👤 {display_name(p1)} vs 👤 {display_name(p2)}\n"
             f"💰 شرط: {format_points(game['bet'])} ⭐\n\n"
-            f"هر کدوم دکمه خودشو بزن!",
-            parse_mode="Markdown",
-            reply_markup=kb,
+            f"هر کدوم دکمه خودشو بزن!"
         )
+        await query.edit_message_text(start_text, parse_mode="Markdown", reply_markup=kb)
+        # The invite message lives in player2's chat; send the same keyboard to player1.
+        try:
+            await ctx.bot.send_message(game["player1"], start_text, parse_mode="Markdown", reply_markup=kb)
+        except Exception:
+            pass
         return
 
     if data.startswith("pvp_reject_"):
         game_id = int(data.split("_")[2])
-        if game_id in _pvp_games:
-            _pvp_games[game_id]["status"] = "rejected"
+        game = _pvp_games.get(game_id)
+        if not game or game["player2"] != user.id or game["status"] != "waiting":
+            await query.edit_message_text("❌ این دعوت قابل رد کردن نیست!")
+            return
+        game["status"] = "rejected"
         await query.edit_message_text("❌ دعوت رد شد!")
+        try:
+            await ctx.bot.send_message(game["player1"], "❌ حریف دعوت بازی رو رد کرد!")
+        except Exception:
+            pass
         return
 
     if data.startswith("dice_"):
@@ -495,6 +507,8 @@ async def callback_handler(update, ctx):
             else:
                 winner = None
                 winner_name = "تساوی"
+                db.add_points(game["player1"], game["bet"])
+                db.add_points(game["player2"], game["bet"])
             game["status"] = "finished"
             result = (
                 f"🎲 *نتیجه تاس*\n\n"
@@ -537,6 +551,8 @@ async def callback_handler(update, ctx):
                 winner_name = display_name(p2)
             else:
                 winner_name = "تساوی"
+                db.add_points(game["player1"], game["bet"])
+                db.add_points(game["player2"], game["bet"])
             game["status"] = "finished"
             text = (
                 f"🪨 *سنگ-کاغذ-قیچی*\n\n"
@@ -576,6 +592,8 @@ async def callback_handler(update, ctx):
                 winner_name = display_name(p2)
             else:
                 winner_name = "تساوی"
+                db.add_points(game["player1"], game["bet"])
+                db.add_points(game["player2"], game["bet"])
             game["status"] = "finished"
             text = (
                 f"🎯 *نتیجه دارت*\n\n"
@@ -656,7 +674,7 @@ async def handle_pvp_start(update, ctx, game_type):
         return
     # Ask for bet
     await msg.reply_text(
-        f"🎮 *دعوت به بازی {game_type}*\n\n"
+        f"🎮 *دعوت به بازی {GAME_NAMES.get(game_type, game_type)}*\n\n"
         f"حریف: {display_name(opponent)}\n"
         f"مبلغ شرط رو انتخاب کن:",
         parse_mode="Markdown",
@@ -682,6 +700,9 @@ async def handle_pvp_bet_callback(update, ctx):
     if not user or not data.startswith("bet_"):
         return
     bet = int(data.split("_")[1])
+    if bet not in PVP_BET_OPTIONS:
+        await query.edit_message_text("❌ مبلغ شرط نامعتبره!")
+        return
     pending = getattr(callback_handler, '_pending_pvp', {}).get(user.id)
     if not pending:
         await query.edit_message_text("❌ دعوت منقضی شده!")
@@ -709,7 +730,7 @@ async def handle_pvp_bet_callback(update, ctx):
     opponent = db.get_user(opponent_id)
     opp_name = display_name(opponent) if opponent else "ناشناس"
     await query.edit_message_text(
-        f"🎮 *دعوت به بازی {game_type}*\n\n"
+        f"🎮 *دعوت به بازی {GAME_NAMES.get(game_type, game_type)}*\n\n"
         f"👤 {display_name(user)} → 👤 {opp_name}\n"
         f"💰 شرط: {format_points(bet)} ⭐\n\n"
         f"منتظر قبول حریف...",
@@ -719,7 +740,7 @@ async def handle_pvp_bet_callback(update, ctx):
     try:
         await ctx.bot.send_message(
             opponent_id,
-            f"🎮 *دعوت به بازی {game_type}*\n\n"
+            f"🎮 *دعوت به بازی {GAME_NAMES.get(game_type, game_type)}*\n\n"
             f"👤 {display_name(user)} تو رو به بازی دعوت کرد!\n"
             f"💰 شرط: {format_points(bet)} ⭐\n\n"
             f"قبول می‌کنی؟",
@@ -856,11 +877,13 @@ async def handle_clan_create(update, ctx):
     user = msg.from_user
     if not user:
         return
-    parts = msg.text.strip().split(maxsplit=2)
-    if len(parts) < 2:
+    prefix = "ساخت تیم"
+    text = msg.text.strip()
+    clan_name = text[len(prefix):].strip() if text.startswith(prefix) else ""
+    if not clan_name:
         await msg.reply_text("📝 نحوه استفاده:\nساخت تیم [نام تیم]")
         return
-    success, message = clan.create_clan(user.id, parts[1])
+    success, message = clan.create_clan(user.id, clan_name)
     await msg.reply_text(message)
 
 
@@ -871,11 +894,13 @@ async def handle_clan_join(update, ctx):
     user = msg.from_user
     if not user:
         return
-    parts = msg.text.strip().split(maxsplit=1)
-    if len(parts) < 2:
+    prefix = "پیوستن به"
+    text = msg.text.strip()
+    clan_name = text[len(prefix):].strip() if text.startswith(prefix) else ""
+    if not clan_name:
         await msg.reply_text("📝 نحوه استفاده:\nپیوستن به [نام تیم]")
         return
-    success, message = clan.join_clan(user.id, parts[1])
+    success, message = clan.join_clan(user.id, clan_name)
     await msg.reply_text(message)
 
 
@@ -933,16 +958,16 @@ async def handle_gift(update, ctx):
     if not user:
         return
     parts = msg.text.strip().split()
-    if len(parts) < 3:
+    if len(parts) < 4 or parts[1] != "به":
         await msg.reply_text("📝 نحوه استفاده:\nهدیه به [@username] [مقدار]")
         return
-    target_username = parts[1].lstrip("@")
+    target_username = parts[2].lstrip("@")
     try:
-        amount = int(parts[2])
+        amount = int(parts[3])
     except ValueError:
         await msg.reply_text("❌ مقدار باید عدد باشه!")
         return
-    if amount <= 0 or db.get_points(user.id) < amount:
+    if not target_username or amount <= 0 or db.get_points(user.id) < amount:
         await msg.reply_text("❌ امتیاز کافی نداری!")
         return
     with db._connect() as conn:

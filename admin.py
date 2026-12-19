@@ -16,6 +16,14 @@ def is_admin(user_id):
     return user_id in ADMIN_USER_IDS
 
 
+def _rest(msg, phrase):
+    """Return message text after a leading plain-text command phrase."""
+    text = (msg.text or "").strip()
+    if not text.startswith(phrase):
+        return ""
+    return text[len(phrase):].strip()
+
+
 async def cmd_admin_panel(update, ctx):
     """پنل ادمین - Show admin dashboard."""
     msg = update.message
@@ -32,7 +40,7 @@ async def cmd_admin_panel(update, ctx):
         "",
         f"👥 تعداد کاربران: *{stats['total_users']}*",
         f"💰 مجموع امتیازات: *{format_points(stats['total_points'])}*",
-        f"🐾 تعداد هاپ‌ها: *{format_points(stats['total_haps'])}*",
+        f"🐾 تعداد هاپ‌ها: *{format_points(stats['total_hops'])}*",
         f"⚔️ تعداد تیم‌ها: *{stats['total_clans']}*",
         f"🚫 کاربران بن شده: *{stats['banned']}*",
         "",
@@ -67,8 +75,8 @@ async def cmd_add_points(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    args = ctx.args
-    if not args or len(args) < 2:
+    args = _rest(msg, "اضافه امتیاز").split()
+    if len(args) < 2:
         await msg.reply_text(
             "📝 نحوه استفاده:\n"
             "اضافه امتیاز [user_id] [مقدار]"
@@ -100,8 +108,8 @@ async def cmd_remove_points(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    args = ctx.args
-    if not args or len(args) < 2:
+    args = _rest(msg, "کم امتیاز").split()
+    if len(args) < 2:
         await msg.reply_text(
             "📝 نحوه استفاده:\n"
             "کم امتیاز [user_id] [مقدار]"
@@ -132,7 +140,7 @@ async def cmd_ban_user(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    args = ctx.args
+    args = _rest(msg, "بن").split()
     if not args:
         await msg.reply_text("📝 نحوه استفاده:\nبن [user_id]")
         return
@@ -157,7 +165,7 @@ async def cmd_unban_user(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    args = ctx.args
+    args = _rest(msg, "آنبن").split()
     if not args:
         await msg.reply_text("📝 نحوه استفاده:\nآنبن [user_id]")
         return
@@ -179,7 +187,7 @@ async def cmd_view_user(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    args = ctx.args
+    args = _rest(msg, "مشاهده کاربر").split()
     if not args:
         await msg.reply_text("📝 نحوه استفاده:\nمشاهده کاربر [user_id]")
         return
@@ -227,10 +235,10 @@ async def cmd_broadcast(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    if not ctx.args:
+    text = _rest(msg, "پیام همگانی")
+    if not text:
         await msg.reply_text("📝 نحوه استفاده:\nپیام همگانی [متن]")
         return
-    text = " ".join(ctx.args)
     await msg.reply_text(f"✅ در حال ارسال پیام به همه کاربران...")
     sent = 0
     with db._connect() as conn:
@@ -269,10 +277,10 @@ async def cmd_set_event(update, ctx):
     if not user or not is_admin(user.id):
         await msg.reply_text("⛔ شما دسترسی ادمین ندارید!")
         return
-    if not ctx.args:
+    event_name = _rest(msg, "تنظیم رویداد")
+    if not event_name:
         await msg.reply_text("📝 نحوه استفاده:\nتنظیم رویداد [نام رویداد]")
         return
-    event_name = " ".join(ctx.args)
     import config
     config.CUSTOM_EVENT = event_name
     await msg.reply_text(f"✅ رویداد جدید تنظیم شد: *{event_name}*")
